@@ -225,7 +225,7 @@ dotnet build
 dotnet test
 
 # Pack locally
-dotnet pack src/Bromine.Xray.Reporter/Bromine.Xray.Reporter.csproj -c Release -o ./nupkgs -p:PackageVersion=1.2.0-local
+dotnet pack src/Bromine.Xray.Reporter/Bromine.Xray.Reporter.csproj -c Release -o ./nupkgs -p:PackageVersion=1.0.0-local
 ```
 
 ## CI/CD
@@ -236,6 +236,6 @@ dotnet pack src/Bromine.Xray.Reporter/Bromine.Xray.Reporter.csproj -c Release -o
 To cut a release:
 
 ```bash
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.0.0
+git push origin v1.0.0
 ```

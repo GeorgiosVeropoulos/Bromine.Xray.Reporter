@@ -230,7 +230,7 @@ dotnet pack src/Bromine.Xray.Reporter/Bromine.Xray.Reporter.csproj -c Release -o
 
 ## CI/CD
 
-- **`.github/workflows/ci.yml`** — runs build + tests on every PR and push to `main`
+- **`.github/workflows/ci.yml`** — runs build + tests on every PR and push to `dev`
 - **`.github/workflows/publish.yml`** — packs and pushes to nuget.org on tags matching `v*.*.*`. Requires a `NUGET_API_KEY` repository secret.
 
 To cut a release:

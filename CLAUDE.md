@@ -21,7 +21,8 @@ src/Bromine.Xray.Reporter/
 │   ├── XrayTestStatus.cs        # Status constants (static class): PASSED, FAILED, ABORTED, BLOCKED, etc.
 │   ├── XrayContentType.cs       # MIME type enum + JsonConverter: Png, Jpeg, Gif, Pdf, etc.
 │   ├── TestPlanRef.cs           # ByLabel(summary, label) or ByKey(jiraKey) — find-or-create vs explicit
-│   └── TestExecutionRef.cs      # Execution reference (label for find-or-create reuse)
+│   ├── TestExecutionRef.cs      # Execution reference (label for find-or-create reuse)
+│   └── AdfDocument.cs           # Jira rich text (ADF): FromText/FromJson/builder + AdfParagraph marks; implicit from string
 └── Extensions/
     └── ScenarioContextExtensions.cs  # TagExtensions — GetXrayKey(prefix?)/GetXrayKeys(prefix?) on IEnumerable<string>
 ```
@@ -32,6 +33,7 @@ src/Bromine.Xray.Reporter/
 
 1. **`StartExecutionAsync(summary, ..., plan, execution, labels, ct)`** — finds/creates Test Plan and Test Execution by label (or uses explicit `TestPlanRef.ByKey(...)`); sets execution metadata. Synchronous `StartExecution(...)` variant accepts pre-resolved keys.
 2. **`LinkToParent(parentIssueKey)`** — configures an Epic/Story to set as parent after the import.
+2b. **`SetField(fieldNameOrId, value)` / `SetFields(map)`** — buffer arbitrary Jira fields (e.g. a project-specific "Environment" select list) to set on the execution issue post-import via `SetIssueFieldsAsync`. Any number of fields = one cached field-list fetch + one PUT. Jira's PUT is all-or-nothing, so per-field 400 rejections (field not on the project's edit screen) are parsed out of the error body, dropped with a warning, and the PUT retried once with the survivors. `GetFieldsAsync` (client) / `GetJiraFieldsAsync` (reporter) expose the cached field list for discovery. Name→ID resolution against `GET /rest/api/3/field` (cached, case-insensitive; ID match is case-*sensitive*; on name collision a single custom field beats system fields). String values auto-shaped from the field schema: option → `{"value"}`, array-of-option → `[{"value"}]`, rich-text (system environment/description, `:textarea` customs) → ADF. Distinct from the `environment` param, which maps to Xray's own Test Environments field.
 3. **`StartTracking(testKey)`** — stamps the start time of the current attempt for a test key. Idempotent.
 4. **`AttachEvidence(testKey, base64, filename, contentType?)`** — buffers evidence mid-test; merged into the result at `RecordResult` time. Default content type is `XrayContentType.Png`.
 5. **`AppendComment(testKey, text)`** — buffers text lines per test key. Drained into the test's comment at `RecordResult` time. Used for step-by-step progress, log lines, anything that should end up in the Xray Test Run comment.
@@ -39,6 +41,8 @@ src/Bromine.Xray.Reporter/
 7. **`SubmitResultsAsync(ct)`** — batch POSTs to `/api/v2/import/execution`. Returns `null` if not initialized or no results (no exception). After import, runs resilient post-processing (parent, labels, Test Plan link, summary/description update) — each in its own try/catch so one failure doesn't block the others.
 
 Constructor overloads accept an optional `ILogger<XrayTestReporter>`, `ILoggerFactory` (passes loggers down to the underlying `XrayCloudClient`), or an injected `IXrayCloudClient` for testing.
+
+All `description` parameters (`StartExecution(Async)`, `TestPlanRef`, `UpdateSummaryAsync`, `CreateIssueAsync`) take `AdfDocument`, implicitly convertible from `string` (line-per-paragraph). The Xray import's `info.description` gets the `ToPlainText()` projection; the real ADF goes through Jira REST. The "Last run | Duration" line is appended as a paragraph to a `Clone()` so the caller's document isn't mutated across submits.
 
 ## How submission works
 
@@ -145,6 +149,10 @@ Proper enum — consumers can't pass arbitrary MIME strings. Used by `XrayEviden
 8. **`scenarioType` field is read-only via GraphQL.** No `updateScenarioType` mutation exists. To change it on an existing test, update the Gherkin via `updateGherkinTestDefinition` so that the presence/absence of `Examples:` triggers re-derivation.
 
 9. **Xray Cloud GraphQL rate limits**: 300 req/5min standard, 1000 req/5min enterprise. The library doesn't currently use GraphQL but documenting for future Gherkin sync work.
+
+10. **Jira REST v3 rich text is ADF; text nodes render verbatim.** Wiki markup (`*bold*`) and Markdown are never parsed inside a `text` node — that parsing only existed in REST v2's plain-string fields. Formatting must be structural (`marks: [{type:"strong"}]`, separate paragraphs). Raw `\n` inside a text node does not render as a line break either — use paragraphs or `hardBreak` nodes. This is why `AdfDocument.FromText` splits lines into paragraphs. ADF fields in v3: `description`, system `environment`, comment bodies, `:textarea` custom fields.
+
+11. **Xray's `info.testEnvironments` only feeds Xray's own "Test Environments" field.** The import endpoint cannot set arbitrary Jira fields on the execution issue (that's only possible with Xray's *multipart* import endpoint, which takes a full Jira `fields` object — not used here). Projects that track environment in their own Jira field (e.g. a custom "Environment" select list) use `SetField`/`SetFields`, which PUT via Jira REST post-import — and, unlike Test Environments, work on reused executions. Note Jira's *system* Environment field always exists, so a custom field named "Environment" is always ambiguous by name — resolution prefers the single custom match.
 
 ### Xray API docs
 

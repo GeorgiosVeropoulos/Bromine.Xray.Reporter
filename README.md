@@ -12,6 +12,8 @@ Framework-agnostic .NET library for reporting BDD/test results to **Xray Cloud**
 - Find or create long-lived **Test Plans** and **Test Executions** by label
 - Per-test timing, retries, and ScenarioOutline example tracking
 - Attach screenshots/files as evidence from anywhere in your test
+- Rich-text (ADF) descriptions — bold/italic/links via a small builder, or raw ADF passthrough
+- Set any Jira field on the Test Execution (e.g. a project-specific "Environment" select list)
 - `ILogger` integration (or silent by default)
 - `CancellationToken` support throughout
 - Automatic retry with exponential backoff on `429` and `5xx` (honors `Retry-After`)
@@ -233,6 +235,51 @@ On reuse:
 - The execution's summary and description are updated each run
 - Test Plan and Test Environments are set once at creation (Xray Cloud limitation — these custom fields aren't on Jira's edit screen and can't be updated after the fact)
 
+## Rich-text descriptions (ADF)
+
+Jira Cloud (REST v3) stores descriptions in [Atlassian Document Format](https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/) and renders text nodes **verbatim** — wiki markup like `*bold*` and Markdown are *not* parsed. Every `description` parameter in the library accepts an `AdfDocument` for real formatting:
+
+```csharp
+await reporter.StartExecutionAsync(
+    summary: "Nightly_Smoke_Tests",
+    description: new AdfDocument()
+        .Paragraph(p => p.Text("Nightly run on ").Bold("Staging").Text(" — ").Italic("develop"))
+        .Paragraph(p => p.Link("Pipeline", "https://ci.example.com/run/123")),
+    execution: new TestExecutionRef("nightly-smoke-staging"));
+```
+
+Plain strings still work everywhere (implicit conversion) — each line becomes its own paragraph, so multi-line descriptions render with real line breaks. The builder supports `Text`, `Bold`, `Italic`, `Code`, `Link`, and `LineBreak` (a line break within the paragraph); for anything else (tables, panels, ...) pass raw ADF:
+
+```csharp
+description: AdfDocument.FromJson("""{"type":"doc","version":1,"content":[ ... ]}""")
+```
+
+The library appends a `Last run: ... | Duration: ...` paragraph on every submit.
+
+## Setting Jira fields on the Test Execution
+
+The `environment` parameter of `StartExecution(Async)` maps to **Xray's own "Test Environments" field**, which Xray only sets at execution creation. If your project uses its *own* Jira fields — say an "Environment" select list — set them with `SetField`, or map any number at once with `SetFields`:
+
+```csharp
+reporter.SetField("Environment", "Staging");        // resolve by display name
+reporter.SetField("customfield_10055", "Staging");  // or by field ID
+
+// bulk — however many fields, it's one field-list lookup and one Jira update:
+reporter.SetFields(new Dictionary<string, object?>
+{
+    ["Environment"]       = "Staging",
+    ["Operator"]          = "GR",
+    ["Release Notes"]     = new AdfDocument().Paragraph(p => p.Bold("v1.4.0")),
+    ["customfield_10200"] = new { value = "Nightly" }   // pre-shaped, sent as-is
+});
+```
+
+- Names are resolved case-insensitively via Jira's field list. If a name matches both a system field and a single custom field (the classic case: Jira's built-in Environment vs. your own), the **custom field wins** — pass the `customfield_XXXXX` ID to target the system field or disambiguate.
+- String values are shaped automatically from the field's schema: select lists become `{"value": ...}`, multi-selects `[{"value": ...}]`, and rich-text fields (including Jira's system Environment) are wrapped as ADF.
+- For full control pass an `AdfDocument` or a pre-shaped object: `reporter.SetField("customfield_10200", new { value = "GR" })`.
+- Fields are applied via Jira REST after every import, so unlike Test Environments this **works for reused executions too**. Failures are logged and never fail the submission — and if Jira rejects a specific field (e.g. it's not on the project's edit screen), that field is dropped with a warning and the remaining fields are retried.
+- To discover what you can map, call `reporter.GetJiraFieldsAsync()` (every field with its schema), or hit `GET /rest/api/3/issue/{key}/editmeta` for the definitive list of fields settable on a given issue.
+
 ## Logging
 
 Pass an `ILogger<XrayTestReporter>` to see what's happening:
@@ -265,6 +312,8 @@ Cancellation propagates cleanly through retries and HTTP calls.
 | `StartExecution(summary, ..., testPlanKey?, testExecutionKey?, labels?)` | Synchronous variant if you already have the keys |
 | `GetOrCreateTestPlanAsync(summary, label, description?, ct)` | Find/create a Test Plan by label; returns the key |
 | `LinkToParent(parentIssueKey)` | Configure Epic/Story parent — set on the execution after import |
+| `SetField(fieldNameOrId, value)` | Set any Jira field on the execution issue after import (e.g. a custom "Environment" select list) |
+| `SetFields(map)` | Bulk variant of `SetField` — map any number of fields in one call, applied as a single Jira update |
 | `StartTracking(testKey)` | Stamp start time for a test key |
 | `AttachEvidence(testKey, base64, filename, contentType?)` | Attach a file mid-test (default: `XrayContentType.Png`) |
 | `AppendComment(testKey, text)` | Append a line to the buffered comment for a test (useful for step-by-step or log lines) |

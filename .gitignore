@@ -10,3 +10,7 @@ obj/
 nupkgs/
 TestResults/
 .DS_Store
+
+# local-only docs & decks
+docs/
+*.pptx

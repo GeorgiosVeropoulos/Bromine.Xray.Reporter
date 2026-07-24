@@ -34,11 +34,12 @@ public sealed class XrayTestReporter : IXrayTestReporter
         public string? Summary { get; set; }
 
         /// <summary>
-        /// The Jira issue description for the Test Execution. The library appends a
-        /// "Last run: ... | Duration: ..." line to this on every submit, so the description
-        /// always shows when the execution was last updated.
+        /// The Jira issue description for the Test Execution, as rich ADF content (plain strings
+        /// convert implicitly). The library appends a "Last run: ... | Duration: ..." paragraph
+        /// to a copy on every submit, so the description always shows when the execution was
+        /// last updated without mutating the caller's document.
         /// </summary>
-        public string? Description { get; set; }
+        public AdfDocument? Description { get; set; }
 
         /// <summary>
         /// Jira key of the Test Plan to link this execution to (e.g. "PROJ-100").
@@ -95,6 +96,14 @@ public sealed class XrayTestReporter : IXrayTestReporter
         /// Used for grouping/filtering in Jira/Xray; not part of the test results themselves.
         /// </summary>
         public List<string>? Labels { get; set; }
+
+        /// <summary>
+        /// Arbitrary Jira fields to set on the Test Execution issue after import, keyed by field
+        /// name or ID (e.g. a project-specific "Environment" select list). Distinct from
+        /// <see cref="Environments"/>, which maps to Xray's own "Test Environments" field.
+        /// Applied via Jira REST on every submit, so it works for reused executions too.
+        /// </summary>
+        public ConcurrentDictionary<string, object?> CustomFields { get; } = new();
     }
 
     public int ResultCount => _tracked.Count;
@@ -128,7 +137,7 @@ public sealed class XrayTestReporter : IXrayTestReporter
         _logger = logger ?? NullLogger<XrayTestReporter>.Instance;
     }
 
-    public void StartExecution(string summary, string? description = null,
+    public void StartExecution(string summary, AdfDocument? description = null,
         string? environment = null, string? testPlanKey = null, string? testExecutionKey = null,
         List<string>? labels = null)
     {
@@ -142,7 +151,7 @@ public sealed class XrayTestReporter : IXrayTestReporter
         _initialized = true;
     }
 
-    public async Task StartExecutionAsync(string summary, string? description = null,
+    public async Task StartExecutionAsync(string summary, AdfDocument? description = null,
         string? environment = null, TestPlanRef? plan = null, TestExecutionRef? execution = null,
         List<string>? labels = null, CancellationToken cancellationToken = default)
     {
@@ -171,7 +180,42 @@ public sealed class XrayTestReporter : IXrayTestReporter
 
     public void LinkToParent(string parentIssueKey) => _execution.ParentIssueKey = parentIssueKey;
 
-    public async Task<string> GetOrCreateTestPlanAsync(string summary, string label, string? description = null, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Sets an arbitrary Jira field on the Test Execution issue — e.g. a project-specific
+    /// "Environment" select list. This is distinct from the <c>environment</c> parameter of
+    /// <see cref="StartExecution"/>, which maps to Xray's own "Test Environments" field.
+    /// <para>
+    /// <paramref name="fieldNameOrId"/> can be a display name ("Environment") or a field ID
+    /// ("customfield_10055"). String values are auto-shaped from the field schema (select lists,
+    /// multi-selects, rich-text); pass an <see cref="AdfDocument"/> or a pre-shaped object for
+    /// full control. Applied via Jira REST after every import — works for new and reused
+    /// executions — and failures are logged without blocking the import or other post-steps.
+    /// Requires Jira credentials. Calling again with the same field overwrites the value.
+    /// </para>
+    /// </summary>
+    public void SetField(string fieldNameOrId, object? value) =>
+        _execution.CustomFields[fieldNameOrId] = value;
+
+    /// <summary>
+    /// Bulk variant of <see cref="SetField"/>: merges all entries into the buffered field map
+    /// (last write per field wins). However many fields are buffered, they are resolved against
+    /// one cached field-list lookup and applied in a single Jira update at submit time.
+    /// </summary>
+    public void SetFields(IReadOnlyDictionary<string, object?> fields)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        foreach (var (nameOrId, value) in fields)
+            _execution.CustomFields[nameOrId] = value;
+    }
+
+    /// <summary>
+    /// Lists every Jira field (system + custom) with schema info — handy for discovering the
+    /// names/IDs to map with <see cref="SetField"/>/<see cref="SetFields"/>. Requires Jira credentials.
+    /// </summary>
+    public Task<IReadOnlyList<JiraField>> GetJiraFieldsAsync(CancellationToken cancellationToken = default) =>
+        _client.GetFieldsAsync(cancellationToken);
+
+    public async Task<string> GetOrCreateTestPlanAsync(string summary, string label, AdfDocument? description = null, CancellationToken cancellationToken = default)
     {
         return await _client.GetOrCreateTestPlanAsync(_options.ProjectKey, summary, label, description, cancellationToken);
     }
@@ -342,9 +386,8 @@ public sealed class XrayTestReporter : IXrayTestReporter
         }
 
         var finalSummary = _execution.Summary ?? $"Test Execution - {DateTime.UtcNow:yyyy-MM-dd HH:mm}";
-        var finalDescription = _execution.Description is not null
-            ? $"{_execution.Description}\nLast run: {finishTime:yyyy-MM-dd HH:mm} UTC | Duration: {duration:hh\\:mm\\:ss}"
-            : $"Last run: {finishTime:yyyy-MM-dd HH:mm} UTC | Duration: {duration:hh\\:mm\\:ss}";
+        var finalDescription = (_execution.Description?.Clone() ?? new AdfDocument())
+            .Paragraph($"Last run: {finishTime:yyyy-MM-dd HH:mm} UTC | Duration: {duration:hh\\:mm\\:ss}");
 
         var payload = new XrayExecutionPayload
         {
@@ -354,7 +397,9 @@ public sealed class XrayTestReporter : IXrayTestReporter
             {
                 Project = _options.ProjectKey,
                 Summary = finalSummary,
-                Description = finalDescription,
+                // Xray's import description is a plain string (and unreliable anyway) — the real
+                // rich-text description is set via Jira REST below.
+                Description = finalDescription.ToPlainText(),
                 StartDate = _startTime.ToString("yyyy-MM-ddTHH:mm:ss+00:00"),
                 FinishDate = finishTime.ToString("yyyy-MM-ddTHH:mm:ss+00:00"),
                 TestPlanKey = _execution.TestPlanKey,
@@ -452,6 +497,21 @@ public sealed class XrayTestReporter : IXrayTestReporter
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogWarning(ex, "Failed to set labels on {Key}", response.Key);
+                }
+            }
+
+            // Arbitrary Jira fields (e.g. a project-specific "Environment" select list) — set on
+            // every submit so reused executions stay up to date too.
+            if (!_execution.CustomFields.IsEmpty)
+            {
+                try
+                {
+                    await _client.SetIssueFieldsAsync(response.Key,
+                        new Dictionary<string, object?>(_execution.CustomFields), cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Failed to set Jira fields on {Key}", response.Key);
                 }
             }
         }

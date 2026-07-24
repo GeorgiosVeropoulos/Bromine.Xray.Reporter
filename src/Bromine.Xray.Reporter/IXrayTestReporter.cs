@@ -6,17 +6,23 @@ public interface IXrayTestReporter : IDisposable
 {
     int ResultCount { get; }
 
-    void StartExecution(string summary, string? description = null,
+    void StartExecution(string summary, AdfDocument? description = null,
         string? environment = null, string? testPlanKey = null, string? testExecutionKey = null,
         List<string>? labels = null);
 
-    Task StartExecutionAsync(string summary, string? description = null,
+    Task StartExecutionAsync(string summary, AdfDocument? description = null,
         string? environment = null, TestPlanRef? plan = null, TestExecutionRef? execution = null,
         List<string>? labels = null, CancellationToken cancellationToken = default);
 
     void LinkToParent(string parentIssueKey);
 
-    Task<string> GetOrCreateTestPlanAsync(string summary, string label, string? description = null, CancellationToken cancellationToken = default);
+    void SetField(string fieldNameOrId, object? value);
+
+    void SetFields(IReadOnlyDictionary<string, object?> fields);
+
+    Task<IReadOnlyList<JiraField>> GetJiraFieldsAsync(CancellationToken cancellationToken = default);
+
+    Task<string> GetOrCreateTestPlanAsync(string summary, string label, AdfDocument? description = null, CancellationToken cancellationToken = default);
 
     void StartTracking(string testKey);
     void AttachEvidence(string testKey, string base64Data, string filename, XrayContentType contentType = XrayContentType.Png);

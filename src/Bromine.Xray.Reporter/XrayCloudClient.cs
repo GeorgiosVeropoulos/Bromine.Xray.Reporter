@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -129,27 +130,13 @@ public sealed class XrayCloudClient : IXrayCloudClient
             $"{_jira.BaseUrl}/rest/api/3/issue/{issueKey}/transitions", authValue, body, cancellationToken);
     }
 
-    public async Task UpdateSummaryAsync(string issueKey, string summary, string? description = null, CancellationToken cancellationToken = default)
+    public async Task UpdateSummaryAsync(string issueKey, string summary, AdfDocument? description = null, CancellationToken cancellationToken = default)
     {
         var authValue = _jira.GetBasicAuthOrThrow("update issues");
 
         var fields = new Dictionary<string, object> { ["summary"] = summary };
         if (description is not null)
-        {
-            fields["description"] = new
-            {
-                type = "doc",
-                version = 1,
-                content = new[]
-                {
-                    new
-                    {
-                        type = "paragraph",
-                        content = new[] { new { type = "text", text = description } }
-                    }
-                }
-            };
-        }
+            fields["description"] = description.ToJsonNode();
 
         var body = JsonSerializer.Serialize(new { fields });
 
@@ -214,7 +201,7 @@ public sealed class XrayCloudClient : IXrayCloudClient
         return keys;
     }
 
-    public async Task<string> CreateIssueAsync(string projectKey, string issueType, string summary, string? description = null, List<string>? labels = null, CancellationToken cancellationToken = default)
+    public async Task<string> CreateIssueAsync(string projectKey, string issueType, string summary, AdfDocument? description = null, List<string>? labels = null, CancellationToken cancellationToken = default)
     {
         var authValue = _jira.GetBasicAuthOrThrow("create issues");
 
@@ -226,19 +213,7 @@ public sealed class XrayCloudClient : IXrayCloudClient
         };
 
         if (description is not null)
-            fields["description"] = new
-            {
-                type = "doc",
-                version = 1,
-                content = new[]
-                {
-                    new
-                    {
-                        type = "paragraph",
-                        content = new[] { new { type = "text", text = description } }
-                    }
-                }
-            };
+            fields["description"] = description.ToJsonNode();
 
         if (labels is { Count: > 0 })
             fields["labels"] = labels;
@@ -257,7 +232,7 @@ public sealed class XrayCloudClient : IXrayCloudClient
     /// uses jittered retry before creating to reduce races, and verifies after creating
     /// that no concurrent job won — earliest-created plan wins (deterministic by JQL ORDER BY).
     /// </summary>
-    public async Task<string> GetOrCreateTestPlanAsync(string projectKey, string summary, string label, string? description = null, CancellationToken cancellationToken = default)
+    public async Task<string> GetOrCreateTestPlanAsync(string projectKey, string summary, string label, AdfDocument? description = null, CancellationToken cancellationToken = default)
     {
         // First check
         var existing = await FindIssueByLabelAsync(projectKey, "Test Plan", label, cancellationToken);
@@ -312,6 +287,203 @@ public sealed class XrayCloudClient : IXrayCloudClient
 
         await SendJiraRequest(HttpMethod.Post,
             $"{_jira.BaseUrl}/rest/api/3/issueLink", authValue, body, cancellationToken);
+    }
+
+    /// <summary>
+    /// Sets arbitrary Jira fields on an issue (e.g. a project-specific "Environment" select list).
+    /// Keys can be field IDs (<c>customfield_10055</c>, <c>environment</c>) or display names
+    /// ("Environment") — names are resolved case-insensitively via <c>GET /rest/api/3/field</c>
+    /// (cached per client instance). When a name matches both a system field and a single custom
+    /// field (Jira's built-in Environment vs. your own), the custom field wins.
+    /// <para>
+    /// String values are auto-shaped from the field schema: select lists become
+    /// <c>{"value": s}</c>, multi-selects <c>[{"value": s}]</c>, and rich-text fields
+    /// (environment/description/textarea) are wrapped as ADF. Pass an <see cref="AdfDocument"/>
+    /// or a pre-shaped object/<see cref="JsonNode"/> for full control over anything else.
+    /// </para>
+    /// </summary>
+    public async Task SetIssueFieldsAsync(string issueKey, IReadOnlyDictionary<string, object?> fields, CancellationToken cancellationToken = default)
+    {
+        var authValue = _jira.GetBasicAuthOrThrow("set issue fields");
+
+        var resolved = new Dictionary<string, object?>();
+        foreach (var (nameOrId, value) in fields)
+        {
+            var field = await ResolveFieldAsync(nameOrId, authValue, cancellationToken);
+            if (field is null)
+            {
+                // Unknown customfield_ IDs are trusted verbatim (the field list can lag behind);
+                // unresolvable names are skipped so one typo doesn't fail the whole update.
+                if (nameOrId.StartsWith("customfield_", StringComparison.OrdinalIgnoreCase))
+                {
+                    resolved[nameOrId] = ShapeFieldValue(value, null);
+                    continue;
+                }
+                _logger.LogWarning("Jira field '{Field}' not found or ambiguous — skipping. Use the field ID (customfield_XXXXX) to disambiguate.", nameOrId);
+                continue;
+            }
+            resolved[field.Id] = ShapeFieldValue(value, field);
+        }
+
+        if (resolved.Count == 0)
+        {
+            _logger.LogWarning("No resolvable Jira fields to set on {Key}.", issueKey);
+            return;
+        }
+
+        var url = $"{_jira.BaseUrl}/rest/api/3/issue/{issueKey}";
+        try
+        {
+            await SendJiraRequest(HttpMethod.Put, url, authValue,
+                JsonSerializer.Serialize(new { fields = resolved }), cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            // Jira's PUT is all-or-nothing: a single field that isn't on the project's edit screen
+            // 400s the entire update. Strip the per-field offenders and retry once so the rest land.
+            var rejected = ExtractRejectedFields(ex.Message, resolved.Keys);
+            if (rejected.Count == 0)
+                throw;
+
+            foreach (var (fieldId, reason) in rejected)
+            {
+                resolved.Remove(fieldId);
+                _logger.LogWarning("Jira rejected field '{FieldId}' on {Key}: {Reason} — retrying without it.",
+                    fieldId, issueKey, reason);
+            }
+
+            if (resolved.Count == 0)
+                return;
+
+            await SendJiraRequest(HttpMethod.Put, url, authValue,
+                JsonSerializer.Serialize(new { fields = resolved }), cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Pulls per-field rejections out of a Jira 400 payload (<c>{"errors":{"customfield_x":"..."}}</c>)
+    /// embedded in the exception message. Returns only fields we actually sent.
+    /// </summary>
+    private static List<(string FieldId, string? Reason)> ExtractRejectedFields(string exceptionMessage, IEnumerable<string> sentFieldIds)
+    {
+        var start = exceptionMessage.IndexOf('{');
+        if (start < 0)
+            return [];
+        try
+        {
+            using var doc = JsonDocument.Parse(exceptionMessage[start..]);
+            if (!doc.RootElement.TryGetProperty("errors", out var errors) || errors.ValueKind != JsonValueKind.Object)
+                return [];
+            return sentFieldIds
+                .Where(id => errors.TryGetProperty(id, out _))
+                .Select(id => (id, errors.GetProperty(id).GetString()))
+                .ToList();
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private List<JiraField>? _fieldCache;
+
+    /// <summary>
+    /// Lists every field in the Jira instance (system + custom) with its schema — useful for
+    /// discovering the names/IDs to map with <see cref="SetIssueFieldsAsync"/>. Cached per
+    /// client instance. Requires Jira credentials.
+    /// </summary>
+    public async Task<IReadOnlyList<JiraField>> GetFieldsAsync(CancellationToken cancellationToken = default)
+    {
+        var authValue = _jira.GetBasicAuthOrThrow("list fields");
+        return await GetFieldsAsync(authValue, cancellationToken);
+    }
+
+    private async Task<JiraField?> ResolveFieldAsync(string nameOrId, string authValue, CancellationToken cancellationToken)
+    {
+        var all = await GetFieldsAsync(authValue, cancellationToken);
+
+        // IDs are exact identifiers ("environment", "customfield_10055") — match them ordinally,
+        // otherwise the display name "Environment" would collide with the system field's ID and
+        // never reach name resolution (where custom fields are preferred).
+        var byId = all.FirstOrDefault(f => string.Equals(f.Id, nameOrId, StringComparison.Ordinal));
+        if (byId is not null)
+            return byId;
+
+        var byName = all.Where(f => string.Equals(f.Name, nameOrId.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byName.Count == 1)
+            return byName[0];
+
+        if (byName.Count > 1)
+        {
+            // A custom field named like a system field (the classic case: "Environment") —
+            // the custom one is almost always the intended target.
+            var custom = byName.Where(f => f.IsCustom).ToList();
+            if (custom.Count == 1)
+            {
+                _logger.LogInformation("Jira field name '{Name}' matches {Count} fields; using custom field {Id}.",
+                    nameOrId, byName.Count, custom[0].Id);
+                return custom[0];
+            }
+            _logger.LogWarning("Jira field name '{Name}' is ambiguous between: {Ids}.",
+                nameOrId, string.Join(", ", byName.Select(f => f.Id)));
+        }
+        return null;
+    }
+
+    private async Task<List<JiraField>> GetFieldsAsync(string authValue, CancellationToken cancellationToken)
+    {
+        if (_fieldCache is not null)
+            return _fieldCache;
+
+        var responseBody = await SendJiraRequest(HttpMethod.Get,
+            $"{_jira.BaseUrl}/rest/api/3/field", authValue, cancellationToken: cancellationToken);
+        var doc = JsonDocument.Parse(responseBody);
+
+        var result = new List<JiraField>();
+        foreach (var f in doc.RootElement.EnumerateArray())
+        {
+            var id = f.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+            if (string.IsNullOrEmpty(id))
+                continue;
+
+            string? type = null, items = null, system = null, custom = null;
+            if (f.TryGetProperty("schema", out var schema))
+            {
+                type = schema.TryGetProperty("type", out var t) ? t.GetString() : null;
+                items = schema.TryGetProperty("items", out var i) ? i.GetString() : null;
+                system = schema.TryGetProperty("system", out var s) ? s.GetString() : null;
+                custom = schema.TryGetProperty("custom", out var c) ? c.GetString() : null;
+            }
+
+            result.Add(new JiraField(
+                Id: id,
+                Name: f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "",
+                IsCustom: id.StartsWith("customfield_", StringComparison.OrdinalIgnoreCase),
+                SchemaType: type, SchemaItems: items, SchemaSystem: system, SchemaCustom: custom));
+        }
+        return _fieldCache = result;
+    }
+
+    private static object? ShapeFieldValue(object? value, JiraField? field)
+    {
+        if (value is AdfDocument doc)
+            return doc.ToJsonNode();
+        if (value is null || field is null)
+            return value;
+
+        var isSelect = field.SchemaType == "option";
+        var isMultiSelect = field.SchemaType == "array" && field.SchemaItems == "option";
+        var isRichText = field.SchemaSystem is "environment" or "description"
+                         || field.SchemaCustom?.EndsWith(":textarea", StringComparison.Ordinal) == true;
+
+        return value switch
+        {
+            string s when isSelect => new { value = s },
+            string s when isMultiSelect => new[] { new { value = s } },
+            string s when isRichText => AdfDocument.FromText(s).ToJsonNode(),
+            IEnumerable<string> list when isMultiSelect => list.Select(s => new { value = s }).ToArray(),
+            _ => value
+        };
     }
 
     private async Task<string> SendJiraRequest(HttpMethod method, string url, string authValue, string? jsonBody = null, CancellationToken cancellationToken = default)

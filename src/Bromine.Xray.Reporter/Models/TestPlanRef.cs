@@ -18,11 +18,11 @@ public class TestPlanRef
     /// <summary>Label used to find an existing Test Plan or to tag a newly created one.</summary>
     public string Label { get; }
 
-    /// <summary>Optional description for newly created Test Plans.</summary>
-    public string? Description { get; }
+    /// <summary>Optional description for newly created Test Plans. Accepts plain strings (implicit conversion) or rich <see cref="AdfDocument"/> content.</summary>
+    public AdfDocument? Description { get; }
 
     /// <summary>Find-or-create by label.</summary>
-    public TestPlanRef(string summary, string label, string? description = null)
+    public TestPlanRef(string summary, string label, AdfDocument? description = null)
     {
         Summary = summary;
         Label = label;
@@ -40,6 +40,6 @@ public class TestPlanRef
     public static TestPlanRef ByKey(string key) => new(key);
 
     /// <summary>Find-or-create by label (same as the constructor).</summary>
-    public static TestPlanRef ByLabel(string summary, string label, string? description = null)
+    public static TestPlanRef ByLabel(string summary, string label, AdfDocument? description = null)
         => new(summary, label, description);
 }
